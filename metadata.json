@@ -1,0 +1,6 @@
+{
+  "name": "GraphForge",
+  "description": "Multi-agent autonomous code generator powered by a deterministic Planner, Architect, and tool-using Coder workflow.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
