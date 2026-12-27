@@ -1,4 +1,4 @@
-import type { ProjectFile, ToolName } from '../src/types/agent.ts';
+import type { ProjectFile, ToolName } from '../src/types/agent';
 
 export function normalizeVirtualPath(inputPath: string): string {
   const cleaned = inputPath

@@ -3,8 +3,8 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import type { DevelopmentPlan, ProjectFile, StreamEventPayload } from './src/types/agent.ts';
-import { runMultiAgentWorkflow } from './server/orchestrator.ts';
+import type { DevelopmentPlan, ProjectFile, StreamEventPayload } from './src/types/agent';
+import { runMultiAgentWorkflow } from './server/orchestrator';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();

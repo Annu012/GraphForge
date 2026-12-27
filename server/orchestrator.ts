@@ -4,9 +4,9 @@ import type {
   ProjectFile,
   StreamEventPayload,
   ToolName,
-} from '../src/types/agent.ts';
-import { DEFAULT_MODEL, formatGeminiError, getGeminiClient, withRetry } from './gemini.ts';
-import { CODER_TOOLS, executeWorkspaceTool, normalizeVirtualPath } from './tools.ts';
+} from '../src/types/agent';
+import { DEFAULT_MODEL, formatGeminiError, getGeminiClient, withRetry } from './gemini';
+import { CODER_TOOLS, executeWorkspaceTool, normalizeVirtualPath } from './tools';
 
 type EmitFn = (event: StreamEventPayload) => void;
 
