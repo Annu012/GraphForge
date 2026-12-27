@@ -353,6 +353,7 @@ export default function App() {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let finished = false;
 
         const processEvent = (ev: StreamEventPayload) => {
           switch (ev.type) {
@@ -576,11 +577,18 @@ export default function App() {
             if (!jsonStr) continue;
             try {
               const parsed = JSON.parse(jsonStr) as StreamEventPayload;
+              if (parsed.type === 'run_complete' || parsed.type === 'run_error') finished = true;
               processEvent(parsed);
             } catch {
               // Skip malformed chunk
             }
           }
+        }
+
+        if (!finished) {
+          throw new Error(
+            'The server connection closed before the build finished, possibly a function timeout. Check the Vercel runtime logs.'
+          );
         }
       } catch (err) {
         if ((err as Error).name !== 'AbortError') {
