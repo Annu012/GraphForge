@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import type { DevelopmentPlan, ProjectFile, StreamEventPayload } from '../src/types/agent';
-import { runMultiAgentWorkflow } from '../server/orchestrator';
+import type { DevelopmentPlan, ProjectFile, StreamEventPayload } from '../src/types/agent.js';
+import { runMultiAgentWorkflow } from '../server/orchestrator.js';
 
 type RequestWithBody = IncomingMessage & {
   body?: unknown;
@@ -100,6 +100,14 @@ export default async function handler(req: RequestWithBody, res: ServerResponse)
       existingPlan,
       signal: abortController.signal,
       emit,
+    });
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Unexpected server error while running the workflow.';
+    emit({
+      type: 'run_error',
+      timestamp: Date.now(),
+      message,
     });
   } finally {
     if (!res.writableEnded) {

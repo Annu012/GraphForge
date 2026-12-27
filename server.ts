@@ -3,8 +3,8 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import type { DevelopmentPlan, ProjectFile, StreamEventPayload } from './src/types/agent';
-import { runMultiAgentWorkflow } from './server/orchestrator';
+import type { DevelopmentPlan, ProjectFile, StreamEventPayload } from './src/types/agent.js';
+import { runMultiAgentWorkflow } from './server/orchestrator.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -74,6 +74,14 @@ app.post('/api/generate', async (req, res) => {
       existingPlan,
       signal: abortController.signal,
       emit,
+    });
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Unexpected server error while running the workflow.';
+    emit({
+      type: 'run_error',
+      timestamp: Date.now(),
+      message,
     });
   } finally {
     if (!res.writableEnded) {

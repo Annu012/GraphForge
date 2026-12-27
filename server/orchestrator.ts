@@ -4,9 +4,9 @@ import type {
   ProjectFile,
   StreamEventPayload,
   ToolName,
-} from '../src/types/agent';
-import { DEFAULT_MODEL, formatGeminiError, getGeminiClient, withRetry } from './gemini';
-import { CODER_TOOLS, executeWorkspaceTool, normalizeVirtualPath } from './tools';
+} from '../src/types/agent.js';
+import { DEFAULT_MODEL, formatGeminiError, getGeminiClient, withRetry } from './gemini.js';
+import { CODER_TOOLS, executeWorkspaceTool, normalizeVirtualPath } from './tools.js';
 
 type EmitFn = (event: StreamEventPayload) => void;
 
@@ -124,7 +124,6 @@ export async function runMultiAgentWorkflow({
   signal,
   emit,
 }: WorkflowInput): Promise<void> {
-  const ai = getGeminiClient();
   const runStart = Date.now();
   let toolCallCount = 0;
 
@@ -153,6 +152,8 @@ export async function runMultiAgentWorkflow({
   });
 
   try {
+    const ai = getGeminiClient();
+
     // ------------------------------------------------------------------
     // NODE 1: PLANNER AGENT
     // ------------------------------------------------------------------
