@@ -36,7 +36,7 @@ Each prompt flows through a sequential, state-machine pipeline with real-time Se
 - **Frontend:** React 19, TypeScript, Vite, Tailwind CSS v4, Lucide Icons, JSZip
 - **Backend (Local & Node):** Express (`server.ts`) with SSE streaming
 - **Serverless Deployment:** Vercel Functions (`api/generate.ts`, `api/health.ts`)
-- **AI Orchestration:** `@google/genai` Interactions API (`gemini-helium`) with structured JSON outputs and multi-turn function calling
+- **AI Orchestration:** Groq Chat Completions API (`openai/gpt-oss-120b`) with JSON outputs and multi-turn function calling
 
 ## Project Structure
 
@@ -45,7 +45,6 @@ Each prompt flows through a sequential, state-machine pipeline with real-time Se
 │   ├── generate.ts         # Vercel streaming serverless endpoint (/api/generate)
 │   └── health.ts           # Vercel health check endpoint (/api/health)
 ├── server/
-│   ├── gemini.ts           # Shared server-side Gemini client, retry & error helpers
 │   ├── orchestrator.ts     # Planner -> Architect -> Coder workflow engine
 │   └── tools.ts            # Virtual filesystem tools & path sanitization
 ├── src/
@@ -67,7 +66,7 @@ Each prompt flows through a sequential, state-machine pipeline with real-time Se
 ### Prerequisites
 
 - Node.js 20+
-- A Gemini API key
+- A Groq API key
 
 ### 1. Install dependencies
 
@@ -77,14 +76,14 @@ npm install
 
 ### 2. Configure environment variables
 
-Copy `.env.example` to `.env` and add your Gemini API key:
+Copy `.env.example` to `.env` and add your Groq API key:
 
 ```bash
 cp .env.example .env
 ```
 
 ```env
-GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
+GROQ_API_KEY="YOUR_GROQ_API_KEY"
 ```
 
 ### 3. Run the development server
@@ -109,7 +108,7 @@ The app will be available at `http://localhost:3000`.
 
 1. Push this repository to GitHub.
 2. Sign in to [Vercel](https://vercel.com), click **Add New Project**, and import the repository.
-3. Add `GEMINI_API_KEY` under **Project Settings → Environment Variables**.
+3. Add `GROQ_API_KEY` under **Project Settings → Environment Variables**.
 4. Click **Deploy**.
 
 `vercel.json` is pre-configured to build the Vite app (`dist/`), route non-API requests to `index.html`, and run `/api/generate` with a 60-second serverless timeout for multi-agent streaming.

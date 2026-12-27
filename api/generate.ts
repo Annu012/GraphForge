@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { GoogleGenAI } from '@google/genai';
 import type {
   ArchitectureSpec,
   DevelopmentPlan,
@@ -8,74 +7,141 @@ import type {
   ToolName,
 } from '../src/types/agent.js';
 
-const DEFAULT_MODEL = 'gemini-helium';
+const DEFAULT_MODEL = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-120b';
+const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
-let cachedClient: GoogleGenAI | null = null;
+// Groq's free plan allows about 8,000 tokens per minute, counting the prompt
+// plus the requested output, so every request has to fit inside that.
+const TOKEN_BUDGET = 7800;
+// Stop before Vercel's 300s function limit so the user gets a clear message.
+const TIME_LIMIT_MS = 285_000;
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+interface ToolCall {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+}
+
+interface ChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
+}
+
+function getGroqKey(): string {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. In Vercel, add GEMINI_API_KEY under Project Settings > Environment Variables (check Production) and redeploy.'
+      'GROQ_API_KEY is not configured. In Vercel, add GROQ_API_KEY under Project Settings > Environment Variables (check Production) and redeploy.'
     );
   }
-  if (!cachedClient) {
-    cachedClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-  }
-  return cachedClient;
+  return apiKey;
 }
 
-function formatGeminiError(err: unknown): string {
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Generation cancelled by user.'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function callGroq(
+  messages: ChatMessage[],
+  options: {
+    signal: AbortSignal;
+    deadline: number;
+    maxTokens: number;
+    json?: boolean;
+    tools?: unknown[];
+  }
+): Promise<ChatMessage> {
+  const apiKey = getGroqKey();
+  const { signal, deadline, json, tools } = options;
+  const promptTokens = Math.ceil(JSON.stringify({ messages, tools }).length / 3.5);
+  const maxTokens = Math.min(options.maxTokens, TOKEN_BUDGET - promptTokens);
+  if (maxTokens < 1000) {
+    throw new Error(
+      "This request is too large for Groq's free token limit. Try a simpler app or a smaller change."
+    );
+  }
+
+  let failures = 0;
+  while (true) {
+    if (signal.aborted) throw new Error('Generation cancelled by user.');
+    const timeLeft = deadline - Date.now();
+    if (timeLeft <= 0) {
+      throw new Error('Ran out of time (Vercel 300s limit). Try a simpler app.');
+    }
+
+    const res = await fetch(GROQ_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: DEFAULT_MODEL,
+        messages,
+        max_completion_tokens: maxTokens,
+        ...(DEFAULT_MODEL.startsWith('openai/gpt-oss')
+          ? { reasoning_effort: 'low', include_reasoning: false }
+          : {}),
+        ...(json ? { response_format: { type: 'json_object' } } : {}),
+        ...(tools ? { tools, tool_choice: 'auto' } : {}),
+      }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeLeft)]),
+    });
+
+    if (res.ok) {
+      const data = (await res.json()) as { choices?: Array<{ message?: ChatMessage }> };
+      const message = data.choices?.[0]?.message;
+      if (!message) throw new Error('Groq returned an empty response.');
+      return message;
+    }
+
+    const errorText = `${res.status} ${await res.text()}`;
+    failures++;
+
+    if (res.status === 429 && failures <= 6) {
+      const waitSeconds = Number(res.headers.get('retry-after')) || 20;
+      // A long wait means a daily limit, which retrying will not fix.
+      if (waitSeconds <= 70 && Date.now() + waitSeconds * 1000 < deadline) {
+        await sleep((waitSeconds + 1) * 1000, signal);
+        continue;
+      }
+    }
+    const badOutput = /tool_use_failed|json_validate_failed/.test(errorText);
+    if ((badOutput || res.status >= 500) && failures <= 2) {
+      await sleep(1000, signal);
+      continue;
+    }
+    throw new Error(errorText);
+  }
+}
+
+function formatGroqError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  if (/API_KEY_INVALID|PERMISSION_DENIED|403|401/i.test(raw)) {
-    return 'Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY in your environment variables.';
+  // Keep the original error visible in Vercel runtime logs.
+  console.error('[GraphForge] pipeline error:', raw);
+  const detail = ` Details: ${raw.slice(0, 300)}`;
+  if (/^40[13] /.test(raw)) {
+    return 'Groq API key was rejected. Please verify GROQ_API_KEY in your environment variables.' + detail;
   }
-  if (/RESOURCE_EXHAUSTED|429|quota/i.test(raw)) {
-    return 'Gemini API rate limit or quota reached. Please wait a moment and try again, or use a billing-enabled key.';
+  if (/^429 /.test(raw)) {
+    return 'Groq rate limit reached. Wait a while and try again.' + detail;
   }
-  if (/NOT_FOUND|404/i.test(raw)) {
-    return `Gemini model "${DEFAULT_MODEL}" was not found or is unavailable for your API key.`;
+  if (/^413 /.test(raw)) {
+    return "The request is larger than your Groq plan allows." + detail;
+  }
+  if (/^404 /.test(raw)) {
+    return `Groq model "${DEFAULT_MODEL}" is unavailable for your API key.` + detail;
   }
   return raw || 'An unexpected error occurred while running the agent pipeline.';
-}
-
-async function withRetry<T>(
-  fn: () => Promise<T>,
-  signal?: AbortSignal,
-  maxRetries = 2
-): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    if (signal?.aborted) {
-      throw new Error('Generation cancelled by user.');
-    }
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = /429|500|502|503|504|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
-      if (!isTransient || attempt === maxRetries) {
-        throw err;
-      }
-      const delayMs = 800 * Math.pow(2, attempt);
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => resolve(), delayMs);
-        signal?.addEventListener(
-          'abort',
-          () => {
-            clearTimeout(timer);
-            reject(new Error('Generation cancelled by user.'));
-          },
-          { once: true }
-        );
-      });
-    }
-  }
-  throw lastError;
 }
 
 function normalizeVirtualPath(inputPath: string): string {
@@ -110,9 +176,8 @@ function detectLanguage(filePath: string): string {
   return 'text';
 }
 
-const CODER_TOOLS = [
+const TOOL_DEFS = [
   {
-    type: 'function' as const,
     name: 'list_files',
     description:
       'List all files currently inside the project workspace with their line count and byte size.',
@@ -122,7 +187,6 @@ const CODER_TOOLS = [
     },
   },
   {
-    type: 'function' as const,
     name: 'read_file',
     description:
       'Read the full text content of an existing file inside the project workspace before editing or referencing it.',
@@ -138,7 +202,6 @@ const CODER_TOOLS = [
     },
   },
   {
-    type: 'function' as const,
     name: 'write_file',
     description:
       'Create a new file or completely overwrite an existing file in the project workspace with complete, production-ready code.',
@@ -158,7 +221,6 @@ const CODER_TOOLS = [
     },
   },
   {
-    type: 'function' as const,
     name: 'delete_file',
     description: 'Delete an obsolete file from the project workspace.',
     parameters: {
@@ -173,6 +235,8 @@ const CODER_TOOLS = [
     },
   },
 ];
+
+const CODER_TOOLS = TOOL_DEFS.map((def) => ({ type: 'function' as const, function: def }));
 
 interface ToolExecutionOutcome {
   outputText: string;
@@ -368,6 +432,7 @@ export async function runMultiAgentWorkflow({
 }: WorkflowInput): Promise<void> {
   const runStart = Date.now();
   let toolCallCount = 0;
+  const deadline = runStart + TIME_LIMIT_MS;
 
   const workspace = new Map<string, ProjectFile>();
   for (const [k, file] of Object.entries(existingFiles ?? {})) {
@@ -393,7 +458,7 @@ export async function runMultiAgentWorkflow({
   });
 
   try {
-    const ai = getGeminiClient();
+    getGroqKey(); // fail fast if the key is missing
 
     // NODE 1: PLANNER AGENT
     const plannerStart = Date.now();
@@ -413,12 +478,11 @@ export async function runMultiAgentWorkflow({
         ? `Existing app plan:\n${JSON.stringify(existingPlan ?? {}, null, 2)}\n\nExisting files:\n${fileManifest || '(none)'}\n\nUser refinement request:\n${prompt}\n\nProduce an updated complete development plan reflecting both the existing app and the requested changes.`
         : `User application request:\n${prompt}\n\nProduce a crisp, complete development plan for a standalone, visually polished browser application built strictly with clean HTML, CSS, and vanilla JavaScript (no build step, no React/Vue/bundler imports required).`;
 
-    const plannerRes = await withRetry(
-      () =>
-        ai.interactions.create({
-          model: DEFAULT_MODEL,
-          input: plannerPrompt,
-          system_instruction: `You are the Planner Agent in a deterministic multi-agent software engineering workflow.
+    const plannerRes = await callGroq(
+      [
+        {
+          role: 'system',
+          content: `You are the Planner Agent in a deterministic multi-agent software engineering workflow.
 Convert the user's plain-English request into a concrete, realistic, well-scoped development plan.
 Technical constraints for the generated app:
 - Standalone client-side web app running in a sandboxed browser iframe.
@@ -426,21 +490,16 @@ Technical constraints for the generated app:
 - Plan 3 to 5 total files (concise, focused, zero bloat).
 - Plan 4 to 6 meaningful core features with real client-side state (and localStorage persistence where helpful).
 - Choose a cohesive, high-contrast, modern color palette (hex codes) and crisp typography (Google Fonts allowed).
-Return strictly valid JSON matching the requested schema.`,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: PLANNER_SCHEMA,
-          },
-          generation_config: {
-            thinking_level: 'low',
-          },
-          store: false,
-        }),
-      signal
+Keep every text field short.
+Return only a JSON object matching this JSON schema:
+${JSON.stringify(PLANNER_SCHEMA)}`,
+        },
+        { role: 'user', content: plannerPrompt },
+      ],
+      { signal, deadline, maxTokens: 2500, json: true }
     );
 
-    const plan = safeParseJson<DevelopmentPlan>(plannerRes.output_text, 'Planner Agent');
+    const plan = safeParseJson<DevelopmentPlan>(plannerRes.content ?? undefined, 'Planner Agent');
     emit({
       type: 'plan_ready',
       agent: 'planner',
@@ -480,37 +539,31 @@ Recommended task order:
 3. Data layer / state & interactive logic (data.js and/or app.js) matching exact element IDs/classes from index.html.
 4. Optional polish task if a separate module/README is helpful.`;
 
-    const architectRes = await withRetry(
-      () =>
-        ai.interactions.create({
-          model: DEFAULT_MODEL,
-          input: architectPrompt,
-          system_instruction: `You are the Architect Agent in a multi-agent code generator.
+    const architectRes = await callGroq(
+      [
+        {
+          role: 'system',
+          content: `You are the Architect Agent in a multi-agent code generator.
 Convert the Planner's specification into deterministic, step-wise implementation tasks for the Coder Agent.
 Rules:
 - Every task must specify exact relative targetFiles (e.g., "index.html", "styles.css", "app.js").
 - Include exact DOM IDs, CSS class names, state shape, and JS function names in instructions so separate files integrate seamlessly on the first try.
 - Use classic <script src="..."></script> tags (in load order before </body>) instead of ES module imports across local files, so the app runs cleanly inside a sandboxed iframe srcDoc.
 - Keep tasks tight and focused (2 to 4 tasks max).
-Return strictly valid JSON matching the requested schema.`,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: ARCHITECT_SCHEMA,
-          },
-          generation_config: {
-            thinking_level: 'low',
-          },
-          store: false,
-        }),
-      signal
+Keep every text field short.
+Return only a JSON object matching this JSON schema:
+${JSON.stringify(ARCHITECT_SCHEMA)}`,
+        },
+        { role: 'user', content: architectPrompt },
+      ],
+      { signal, deadline, maxTokens: 3500, json: true }
     );
 
     const rawArch = safeParseJson<
       Omit<ArchitectureSpec, 'tasks'> & {
         tasks: Array<Omit<ArchitectureSpec['tasks'][number], 'status'>>;
       }
-    >(architectRes.output_text, 'Architect Agent');
+    >(architectRes.content ?? undefined, 'Architect Agent');
 
     const architecture: ArchitectureSpec = {
       architectureNotes: rawArch.architectureNotes,
@@ -561,6 +614,7 @@ Guidelines:
 - Include realistic seed data where appropriate so the app looks immediately alive and functional on first load.
 - Avoid alert()/confirm()/prompt(); build clean inline UI states or modals instead.
 - Never reference unverified external image URLs (no unsplash/picsum/placeholder.com). Use clean inline SVGs or CSS visuals when graphics are needed.
+- The model has a small token budget: keep each file compact (under 200 lines) and write one file per tool call.
 - Once all target files for the current task are written and complete, reply with a concise 1-sentence summary of what you completed (no code blocks).`;
 
     for (const task of architecture.tasks) {
@@ -596,12 +650,12 @@ Instructions: ${task.instructions}
 
 Use your tools (list_files, read_file, write_file) to implement this task completely. When finished, output a brief 1-sentence completion note.`;
 
-      const conversationSteps: Array<Record<string, unknown>> = [
-        {
-          type: 'user_input',
-          content: [{ type: 'text', text: taskPrompt }],
-        },
+      const baseMessages: ChatMessage[] = [
+        { role: 'system', content: coderSystemInstruction },
+        { role: 'user', content: taskPrompt },
       ];
+      let messages = [...baseMessages];
+      const written = new Set<string>();
 
       let turns = 0;
       const MAX_TURNS_PER_TASK = 6;
@@ -611,41 +665,30 @@ Use your tools (list_files, read_file, write_file) to implement this task comple
         if (signal.aborted) throw new Error('Generation cancelled by user.');
         turns++;
 
-        const interaction = await withRetry(
-          () =>
-            ai.interactions.create({
-              model: DEFAULT_MODEL,
-              input: conversationSteps as never,
-              system_instruction: coderSystemInstruction,
-              tools: CODER_TOOLS,
-              generation_config: {
-                thinking_level: 'low',
-              },
-              store: false,
-            }),
-          signal
-        );
+        const reply = await callGroq(messages, {
+          signal,
+          deadline,
+          maxTokens: 6000,
+          tools: CODER_TOOLS,
+        });
 
-        const steps = interaction.steps ?? [];
-        conversationSteps.push(...(steps as unknown as Array<Record<string, unknown>>));
-
-        const functionCalls = steps.filter(
-          (step): step is Extract<typeof step, { type: 'function_call' }> =>
-            step.type === 'function_call'
-        );
-
+        const functionCalls = reply.tool_calls ?? [];
         if (functionCalls.length === 0) {
-          taskSummary = interaction.output_text?.trim() || `Completed ${task.title}.`;
+          taskSummary = reply.content?.trim() || `Completed ${task.title}.`;
           break;
         }
 
-        const resultSteps: Array<Record<string, unknown>> = [];
+        const resultMessages: ChatMessage[] = [];
+        let wroteThisTurn = false;
         for (const call of functionCalls) {
-          const toolName = call.name as ToolName;
-          const args =
-            call.arguments && typeof call.arguments === 'object'
-              ? (call.arguments as Record<string, unknown>)
-              : {};
+          const toolName = call.function.name as ToolName;
+          let args: Record<string, unknown> = {};
+          let parseError = '';
+          try {
+            args = JSON.parse(call.function.arguments || '{}') as Record<string, unknown>;
+          } catch {
+            parseError = 'Tool arguments were not valid JSON. Send the call again.';
+          }
           toolCallCount++;
 
           emit({
@@ -671,8 +714,8 @@ Use your tools (list_files, read_file, write_file) to implement this task comple
           });
 
           try {
+            if (parseError) throw new Error(parseError);
             const outcome = executeWorkspaceTool(workspace, toolName, args);
-
             emit({
               type: 'tool_result',
               agent: 'coder',
@@ -708,12 +751,11 @@ Use your tools (list_files, read_file, write_file) to implement this task comple
               });
             }
 
-            resultSteps.push({
-              type: 'function_result',
-              call_id: call.id,
-              name: call.name,
-              result: outcome.outputText,
-            });
+            if (outcome.updatedFile) {
+              written.add(outcome.updatedFile.path);
+              wroteThisTurn = true;
+            }
+            resultMessages.push({ role: 'tool', tool_call_id: call.id, content: outcome.outputText });
           } catch (toolErr) {
             const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
             emit({
@@ -726,16 +768,28 @@ Use your tools (list_files, read_file, write_file) to implement this task comple
               timestamp: Date.now(),
               message: `Tool error: ${errMsg}`,
             });
-            resultSteps.push({
-              type: 'function_result',
-              call_id: call.id,
-              name: call.name,
-              result: `Error: ${errMsg}`,
-            });
+            resultMessages.push({ role: 'tool', tool_call_id: call.id, content: `Error: ${errMsg}` });
           }
         }
 
-        conversationSteps.push(...resultSteps);
+        // Stop once every target file exists; this saves a request.
+        if (
+          task.targetFiles.length > 0 &&
+          task.targetFiles.every((f) => written.has(f.replace(/^(\.?\/)+/, '')))
+        ) {
+          break;
+        }
+
+        // Do not resend whole files after writing them: it would exceed the token limit.
+        messages = wroteThisTurn
+          ? [
+              ...baseMessages,
+              {
+                role: 'user',
+                content: `Already written for this task: ${[...written].join(', ')}. Write any remaining target files, otherwise reply with a one-sentence summary.`,
+              },
+            ]
+          : [...messages, { role: 'assistant', content: reply.content, tool_calls: functionCalls }, ...resultMessages];
       }
 
       emit({
@@ -770,7 +824,7 @@ Use your tools (list_files, read_file, write_file) to implement this task comple
     emit({
       type: 'run_error',
       timestamp: Date.now(),
-      message: formatGeminiError(err),
+      message: formatGroqError(err),
     });
   }
 }
